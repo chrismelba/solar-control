@@ -33,6 +33,9 @@ class Device:
     car_soc_sensor: Optional[str] = None  # Home Assistant entity ID for the car's state of charge (%)
     car_floor_soc: Optional[float] = None  # Always charge below this SoC (%), any tariff, max rate
     car_cheap_soc: Optional[float] = None  # Charge on cheap/free power below this SoC (%)
+    car_road_trip_soc: Optional[float] = None  # Road trip: charge to / hold at this SoC (%) before the final stretch (default 90)
+    car_battery_kwh: Optional[float] = None  # Usable battery capacity (kWh), seeds the kWh-per-% estimate
+    car_charge_limit_entity: Optional[str] = None  # HA number entity for the car's own charge limit (%)
 
     def to_dict(self) -> dict:
         return {
@@ -56,7 +59,10 @@ class Device:
             'is_car': self.is_car,
             'car_soc_sensor': self.car_soc_sensor,
             'car_floor_soc': self.car_floor_soc,
-            'car_cheap_soc': self.car_cheap_soc
+            'car_cheap_soc': self.car_cheap_soc,
+            'car_road_trip_soc': self.car_road_trip_soc,
+            'car_battery_kwh': self.car_battery_kwh,
+            'car_charge_limit_entity': self.car_charge_limit_entity
         }
 
     @staticmethod
@@ -93,7 +99,9 @@ class Device:
             'energy_delivered_today': float,
             'min_daily_power': float,
             'car_floor_soc': float,
-            'car_cheap_soc': float
+            'car_cheap_soc': float,
+            'car_road_trip_soc': float,
+            'car_battery_kwh': float
         }
         
         # Apply conversions

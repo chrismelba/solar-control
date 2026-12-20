@@ -244,3 +244,86 @@ class TestAutoClearPublishesState:
         assert device_state.road_trip is False
         slug = slugify(device_state.device.name)
         assert published(fake_broker)[ROAD_TRIP_STATE_TOPIC.format(slug=slug)] == "OFF"
+
+
+# ---------------------------------------------------------------------------
+# Departure entities: switch, text and sensor kinds
+# ---------------------------------------------------------------------------
+
+from mqtt_client import publish_entity_state
+
+DEP_TIME_CONFIG = SWITCH_KINDS["departure_time"]["config_topic"]
+DEP_TIME_STATE = SWITCH_KINDS["departure_time"]["state_topic"]
+DEP_TIME_COMMAND = SWITCH_KINDS["departure_time"]["command_topic"]
+DEP_TARGET_COMMAND = SWITCH_KINDS["departure_target"]["command_topic"]
+STATUS_CONFIG = SWITCH_KINDS["road_trip_status"]["config_topic"]
+STATUS_STATE = SWITCH_KINDS["road_trip_status"]["state_topic"]
+STATUS_ATTRS = SWITCH_KINDS["road_trip_status"]["attributes_topic"]
+
+
+class TestDepartureEntities:
+    def test_text_discovery_has_pattern_and_command_topic(self, fake_broker):
+        sync_device_switch_discovery("departure_time", {"My Car": "2026-12-21 07:30"})
+        msgs = published(fake_broker)
+        config = json.loads(msgs[DEP_TIME_CONFIG.format(slug="my_car")])
+        assert DEP_TIME_CONFIG.startswith("homeassistant/text/")
+        assert config["command_topic"] == DEP_TIME_COMMAND.format(slug="my_car")
+        assert "pattern" in config
+        assert msgs[DEP_TIME_STATE.format(slug="my_car")] == "2026-12-21 07:30"
+
+    def test_text_pattern_accepts_time_datetime_and_empty(self):
+        import re
+        pattern = re.compile(SWITCH_KINDS["departure_time"]["extra"]["pattern"])
+        for ok in ["07:30", "23:59", "2026-12-21 07:30", "2026-12-21T07:30", ""]:
+            assert pattern.match(ok), ok
+        for bad in ["24:00", "7:30", "tomorrow"]:
+            assert not pattern.match(bad), bad
+
+    def test_sensor_discovery_has_no_command_topic(self, fake_broker):
+        sync_device_switch_discovery("road_trip_status", {"Car": "Off"})
+        config = json.loads(published(fake_broker)[STATUS_CONFIG.format(slug="car")])
+        assert STATUS_CONFIG.startswith("homeassistant/sensor/")
+        assert "command_topic" not in config
+        assert config["json_attributes_topic"] == STATUS_ATTRS.format(slug="car")
+
+    def test_entity_state_and_attributes_published_on_change_only(self, fake_broker):
+        sync_device_switch_discovery("road_trip_status", {"Car": "Off"})
+        fake_broker.publish.reset_mock()
+        publish_entity_state("road_trip_status", "Car", "Holding at 90%", attributes={"phase": "hold"})
+        msgs = published(fake_broker)
+        assert msgs[STATUS_STATE.format(slug="car")] == "Holding at 90%"
+        assert json.loads(msgs[STATUS_ATTRS.format(slug="car")]) == {"phase": "hold"}
+        fake_broker.publish.reset_mock()
+        publish_entity_state("road_trip_status", "Car", "Holding at 90%", attributes={"phase": "hold"})
+        fake_broker.publish.assert_not_called()
+
+    def test_attributes_republished_on_reconnect(self, fake_broker):
+        sync_device_switch_discovery("road_trip_status", {"Car": "Off"})
+        publish_entity_state("road_trip_status", "Car", "x", attributes={"phase": "final"})
+        fake_broker.publish.reset_mock()
+        mqtt_client._publish_all_discovery()
+        assert json.loads(published(fake_broker)[STATUS_ATTRS.format(slug="car")]) == {"phase": "final"}
+
+    def test_text_command_passes_raw_string(self, fake_broker):
+        sync_device_switch_discovery("departure_time", {"My Car": ""})
+        handler = MagicMock()
+        set_switch_command_handler("departure_time", handler)
+        on_message(None, None, make_msg(DEP_TIME_COMMAND.format(slug="my_car"), " 07:30 "))
+        handler.assert_called_once_with("My Car", "07:30")
+
+    def test_departure_target_switch_command(self, fake_broker):
+        sync_device_switch_discovery("departure_target", {"My Car": False})
+        handler = MagicMock()
+        set_switch_command_handler("departure_target", handler)
+        on_message(None, None, make_msg(DEP_TARGET_COMMAND.format(slug="my_car"), "ON"))
+        handler.assert_called_once_with("My Car", True)
+
+    def test_road_trip_command_not_confused_with_departure(self, fake_broker):
+        sync_device_switch_discovery("road_trip", {"My Car": False})
+        sync_device_switch_discovery("departure_target", {"My Car": False})
+        rt, dt = MagicMock(), MagicMock()
+        set_switch_command_handler("road_trip", rt)
+        set_switch_command_handler("departure_target", dt)
+        on_message(None, None, make_msg(ROAD_TRIP_COMMAND_TOPIC.format(slug="my_car"), "ON"))
+        rt.assert_called_once_with("My Car", True)
+        dt.assert_not_called()

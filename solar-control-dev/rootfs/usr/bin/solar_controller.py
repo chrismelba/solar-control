@@ -3,16 +3,18 @@
 import logging
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import requests
 import os
 import math
 from typing import Dict, List, Optional, Tuple
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from device import Device
 from battery import Battery
 import json
 import mqtt_client
+import departure as dep
+from notifier import Notifier
 from utils import setup_logging, entity_state_to_is_on
 
 # Configure logging
@@ -31,9 +33,28 @@ class DeviceState:
     has_completed: bool = False
     one_off_charge_target: Optional[float] = None   # kWh requested
     one_off_charge_start_energy: Optional[float] = None  # energy_delivered_today at request time
-    road_trip: bool = False                          # car: charge to 100% on cheap/free power
+    road_trip: bool = False                          # car: road trip charge (hold level, or 100% by departure)
     car_soc: Optional[float] = None                  # car: SoC %, refreshed once per control loop
     auto_control: bool = True                        # False = hands off: controller never commands this device
+    # --- Road trip departure targeting (see departure.py) ---
+    departure_target: bool = False                   # aim for 100% right at departure_time
+    departure_time: Optional[datetime] = None        # aware UTC
+    car_limit_original: Optional[float] = None       # car's own charge limit before we raised it
+    departure_plan: Optional[dep.DeparturePlan] = None
+    departure_committed: Optional[str] = None        # 'deadline'/'final' once started (sticky)
+    learner: dep.KwhPerPctLearner = field(default_factory=dep.KwhPerPctLearner)
+    accept_ratio: float = 1.0                        # measured / commanded power (taper)
+    last_amp_change: Optional[datetime] = None
+    last_good_soc: Optional[float] = None            # last successful SoC reading
+    last_good_soc_at: Optional[datetime] = None      # when the car reported it
+    last_power: float = 0.0                          # measured draw this loop (cars)
+    low_power_since: Optional[datetime] = None       # charger on but car not drawing
+    car_limit_requested: Optional[float] = None
+    car_limit_requested_at: Optional[datetime] = None
+
+    @property
+    def kwh_per_pct(self) -> Optional[float]:
+        return self.learner.kwh_per_pct
 
 @dataclass
 class DebugState:
@@ -82,6 +103,34 @@ class SolarController:
         self.debug_state: Optional[DebugState] = None
         self.manual_power_override: Optional[float] = None
         self._loop_lock = threading.Lock()
+        self.notifier = Notifier(self.hass_url, self.supervisor_token,
+                                 notify_service_fn=lambda: self.load_config().get('notify_service'))
+        self._tz = None
+        self._tz_checked_at: Optional[datetime] = None
+        self._soc_updated: Dict[str, datetime] = {}  # car name -> SoC sensor last_updated
+        self._last_voltage: Optional[float] = None
+
+    def get_local_tz(self):
+        """Home Assistant's configured time zone (pytz), cached. Falls back to
+        the TZ env var, then UTC; a failed lookup is retried after 10 minutes."""
+        now = datetime.now(timezone.utc)
+        if self._tz is not None and (self._tz_checked_at is None
+                                     or now - self._tz_checked_at < timedelta(minutes=10)):
+            return self._tz
+        name = None
+        try:
+            response = requests.get(f"{self.hass_url}/api/config", headers=self.get_headers(), timeout=10)
+            response.raise_for_status()
+            name = response.json().get('time_zone')
+        except Exception as e:
+            logger.warning(f"Could not read HA time zone: {e}")
+        if name:
+            self._tz = dep.resolve_tz(name)
+            self._tz_checked_at = None          # success: cache for good
+        else:
+            self._tz = dep.resolve_tz(os.environ.get('TZ'))
+            self._tz_checked_at = now           # fallback: retry later
+        return self._tz
         
     def get_headers(self) -> dict:
         """Get headers for Home Assistant API requests"""
@@ -419,6 +468,8 @@ class SolarController:
                     )
                     response.raise_for_status()
                     logger.info(f"Successfully set amperage for {device.name} to {amperage}A")
+                    if device_state.current_amperage != amperage:
+                        device_state.last_amp_change = current_time
                     logger.debug(f"Response status: {response.status_code}")
                     logger.debug(f"Response content: {response.text}")
                     device_state.current_amperage = amperage
@@ -493,20 +544,29 @@ class SolarController:
                 headers=self.get_headers()
             )
             response.raise_for_status()
-            return float(response.json().get('state'))
+            data = response.json()
+            soc = float(data.get('state'))
+            try:
+                self._soc_updated[device.name] = datetime.fromisoformat(
+                    str(data.get('last_updated')).replace('Z', '+00:00'))
+            except (TypeError, ValueError):
+                self._soc_updated.pop(device.name, None)
+            return soc
         except Exception as e:
             logger.warning(f"Failed to read car SoC for {device.name}: {e}")
             return None
 
     def get_car_charge_tier(self, device_state: DeviceState) -> str:
         """Determine what kind of power a car may currently charge on, based on
-        its cached SoC (refreshed once per control loop).
+        its cached SoC and road-trip plan (refreshed once per control loop).
 
         Returns:
-            'floor' - below the protection floor: charge in any mode, at max amperage
-            'cheap' - below the cheap-power target (or road trip active): charge on cheap/free power
-            'solar' - above targets but not full: charge on excess solar only
-            'full'  - at 100%: don't charge
+            'floor'     - below the protection floor: charge in any mode, at max amperage
+            'departure' - road trip final stretch / deadline: mandatory, plan's amperage
+            'cheap'     - below the cheap-power target (or road trip hold level): cheap/free power
+            'hold'      - road trip at its hold level before the final stretch: don't charge
+            'solar'     - above targets but not full: charge on excess solar only
+            'full'      - at 100%: don't charge
 
         If the SoC can't be read, falls back to 'solar' (pre-car behaviour).
         """
@@ -516,28 +576,380 @@ class SolarController:
             return 'solar'
         if device.car_floor_soc is not None and soc < device.car_floor_soc:
             return 'floor'
-        if device_state.road_trip and soc < 100:
-            return 'cheap'
+        if device_state.road_trip:
+            plan = device_state.departure_plan
+            if plan is not None:
+                if plan.wants_mandatory_charge:
+                    return 'departure'
+                if plan.phase == 'hold':
+                    return 'hold'
+                if plan.phase == 'bulk':
+                    return 'cheap'
+                # 'waiting' / 'complete': normal daily rules below
+            elif not device_state.departure_target and soc < self.road_trip_hold_soc(device):
+                return 'cheap'
         if device.car_cheap_soc is not None and soc < device.car_cheap_soc:
             return 'cheap'
         if soc < 100:
             return 'solar'
         return 'full'
 
-    def refresh_car_states(self):
-        """Refresh cached car SoC values and auto-clear finished road trips."""
+    @staticmethod
+    def road_trip_hold_soc(device: Device) -> float:
+        return device.car_road_trip_soc or dep.DEFAULT_HOLD_SOC
+
+    def car_status_text(self, device_state: DeviceState) -> str:
+        """One-line road trip status for the UI / MQTT sensor."""
+        if not device_state.device.is_car:
+            return ''
+        if not device_state.road_trip:
+            return 'Off'
+        if device_state.departure_plan is not None:
+            return device_state.departure_plan.status
+        hold = self.road_trip_hold_soc(device_state.device)
+        if device_state.departure_target and device_state.departure_time is None:
+            return 'Set a departure time'
+        if device_state.car_soc is None:
+            return 'Waiting for car SoC'
+        return f'Charging to {hold:.0f}% on cheap power'
+
+    def refresh_car_states(self, voltage: Optional[float] = None):
+        """Once per control loop: refresh car SoC caches, learn kWh/%, plan road
+        trips, manage the car's own charge limit and raise alerts."""
+        now = datetime.now(timezone.utc)
         for device_state in self.device_states.values():
             device = device_state.device
-            if device.is_car and device.car_soc_sensor:
-                device_state.car_soc = self.get_car_soc(device)
-                if (device_state.road_trip and device_state.car_soc is not None
-                        and device_state.car_soc >= 99.5):
-                    logger.info(f"Road trip charge complete for {device.name} "
-                                f"(SoC {device_state.car_soc:.1f}%) - clearing road trip mode")
-                    device_state.road_trip = False
-                    mqtt_client.publish_road_trip_state(device.name, False)
-            else:
+            if not (device.is_car and device.car_soc_sensor):
                 device_state.car_soc = None
+                device_state.departure_plan = None
+                continue
+            device_state.car_soc = self.get_car_soc(device)
+            if device_state.car_soc is not None:
+                device_state.last_good_soc = device_state.car_soc
+                device_state.last_good_soc_at = self._soc_updated.get(device.name) or now
+            try:
+                self._update_car_learning(device_state, now, voltage)
+            except Exception as e:
+                logger.error(f"Error updating charge learning for {device.name}: {e}")
+            try:
+                if voltage is None:
+                    voltage = self.get_grid_voltage()
+                self._update_road_trip(device_state, now, voltage)
+            except Exception as e:
+                logger.error(f"Error updating road trip for {device.name}: {e}", exc_info=True)
+            self.publish_car_entities(device_state)
+
+    def format_departure_local(self, device_state: DeviceState, fmt: str = '%Y-%m-%d %H:%M') -> str:
+        """Departure time in HA's local time zone ('' if unset)."""
+        if device_state.departure_time is None:
+            return ''
+        return device_state.departure_time.astimezone(self.get_local_tz()).strftime(fmt)
+
+    def road_trip_attributes(self, device_state: DeviceState) -> dict:
+        device = device_state.device
+        plan = device_state.departure_plan
+        attrs = plan.to_dict() if plan is not None else {'phase': None}
+        attrs.update({
+            'road_trip': device_state.road_trip,
+            'departure_target': device_state.departure_target,
+            'departure_time': device_state.departure_time.isoformat() if device_state.departure_time else None,
+            'hold_soc': self.road_trip_hold_soc(device),
+            'kwh_per_pct': round(dep.effective_kwh_per_pct(device_state.learner.kwh_per_pct,
+                                                           device.car_battery_kwh), 3),
+            'kwh_per_pct_learned': device_state.learner.kwh_per_pct is not None,
+            'accept_ratio': round(device_state.accept_ratio, 2),
+        })
+        return attrs
+
+    def publish_car_entities(self, device_state: DeviceState):
+        """Publish the road trip status sensor + departure time text for a car
+        (no-ops when unchanged or MQTT discovery isn't set up)."""
+        name = device_state.device.name
+        try:
+            mqtt_client.publish_entity_state('road_trip_status', name,
+                                             self.car_status_text(device_state)[:255],
+                                             attributes=self.road_trip_attributes(device_state))
+            mqtt_client.publish_entity_state('departure_time', name,
+                                             self.format_departure_local(device_state))
+            mqtt_client.publish_entity_state('departure_target', name, device_state.departure_target)
+        except Exception as e:
+            logger.error(f"Error publishing road trip entities for {name}: {e}")
+
+    def _update_car_learning(self, device_state: DeviceState, now: datetime, voltage: Optional[float]):
+        device = device_state.device
+        power = 0.0
+        if device_state.is_on and device.current_power_sensor:
+            power = self.get_device_power(device_state)
+        device_state.last_power = power
+        device_state.learner.update(now, power, device_state.car_soc,
+                                    self._soc_updated.get(device.name))
+        # Learn how much of the commanded power the car actually takes
+        # (falls near 100% as the car tapers); skip the first 2 min after a switch
+        if (power >= dep.CHARGING_MIN_POWER_W and device.has_variable_amperage
+                and device_state.current_amperage
+                and device_state.last_state_change
+                and now - device_state.last_state_change > timedelta(minutes=2)):
+            v = voltage if voltage else self.get_grid_voltage()
+            device_state.accept_ratio = dep.update_accept_ratio(
+                device_state.accept_ratio, power, v, device_state.current_amperage)
+
+    def _alert_key(self, device: Device, kind: str) -> str:
+        return f"{mqtt_client.slugify(device.name)}_rt_{kind}"
+
+    def _update_road_trip(self, device_state: DeviceState, now: datetime, voltage: float):
+        device = device_state.device
+        if not device_state.road_trip:
+            if device_state.departure_target or device_state.departure_time is not None:
+                self._clear_departure(device_state)
+            device_state.departure_plan = None
+            device_state.departure_committed = None
+            device_state.low_power_since = None
+            self.notifier.clear_prefix(self._alert_key(device, ''))
+            self._restore_car_limit(device_state)
+            return
+
+        hold = self.road_trip_hold_soc(device)
+        soc_est = self._estimated_soc(device_state)
+        if soc_est is None:
+            device_state.departure_plan = None
+            return
+
+        limit_target = None
+        if device_state.departure_target and device_state.departure_time is not None:
+            plan = self.replan_departure(device_state, now, voltage)
+            soc_for_plan = self._soc_for_plan(device_state, soc_est)
+            tz = self.get_local_tz()
+            depart_str = dep.fmt_local(device_state.departure_time, tz, now)
+
+            if plan.phase == 'complete':
+                key = self._alert_key(device, 'ready')
+                self.notifier.notify(key, f"{device.name} is ready",
+                                     f"{device.name} is at {soc_for_plan:.0f}%, ready for departure at {depart_str}.")
+                self.notifier.forget(key)
+                self._end_road_trip(device_state, f"reached {soc_for_plan:.0f}%")
+                return
+            if plan.phase == 'after_departure' and now >= device_state.departure_time + dep.AFTER_DEPARTURE_GRACE:
+                if soc_est < dep.FULL_SOC:
+                    key = self._alert_key(device, 'missed')
+                    self.notifier.notify(key, f"{device.name} road trip charge ended",
+                                         f"Departure time {depart_str} passed with {device.name} at "
+                                         f"{soc_est:.0f}%. Road trip charging has been turned off.")
+                    self.notifier.forget(key)
+                self._end_road_trip(device_state, "departure time passed")
+                return
+
+            at_risk_key = self._alert_key(device, 'at_risk')
+            if plan.phase in ('final', 'deadline') and plan.projected_soc is not None:
+                if plan.projected_soc < dep.AT_RISK_SOC:
+                    self.notifier.notify(at_risk_key, f"{device.name} may not be full by departure",
+                                         f"Even at full rate {device.name} is expected to reach only "
+                                         f"~{plan.projected_soc:.0f}% by {depart_str}.")
+                elif plan.projected_soc >= dep.AT_RISK_SOC + 0.5:
+                    self.notifier.clear(at_risk_key)
+
+            stale_key = self._alert_key(device, 'stale')
+            if (plan.wants_mandatory_charge and device_state.last_good_soc_at
+                    and now - device_state.last_good_soc_at > timedelta(minutes=60)):
+                self.notifier.notify(stale_key, f"{device.name} SoC not updating",
+                                     f"{device.name} hasn't reported its charge level for over an hour; "
+                                     f"the final charge is running on an estimate (~{soc_est:.0f}%).")
+            else:
+                self.notifier.clear(stale_key)
+
+            if plan.phase in ('final', 'deadline', 'after_departure'):
+                limit_target = 100.0
+            elif plan.phase in ('bulk', 'hold'):
+                limit_target = hold
+        else:
+            device_state.departure_plan = None
+            device_state.departure_committed = None
+            if device_state.departure_target:
+                limit_target = None  # waiting for a departure time to be set
+            elif device_state.car_soc is not None and device_state.car_soc >= hold:
+                self._end_road_trip(device_state, f"reached road trip target {hold:.0f}%")
+                return
+            else:
+                limit_target = hold
+
+        if limit_target is not None:
+            self._ensure_car_limit(device_state, limit_target, now)
+        self._check_charge_refusal(device_state, now, hold)
+
+    def _estimated_soc(self, device_state: DeviceState) -> Optional[float]:
+        k = dep.effective_kwh_per_pct(device_state.learner.kwh_per_pct,
+                                      device_state.device.car_battery_kwh)
+        return dep.estimate_soc(device_state.last_good_soc,
+                                device_state.learner.energy_since_reading, k)
+
+    @staticmethod
+    def _soc_for_plan(device_state: DeviceState, soc_est: float) -> float:
+        # Only a fresh reading may declare the car full (dead reckoning can overshoot)
+        fresh = device_state.car_soc
+        if fresh is not None and fresh >= dep.FULL_SOC:
+            return fresh
+        return min(soc_est, dep.FULL_SOC - 0.1)
+
+    def replan_departure(self, device_state: DeviceState, now: Optional[datetime] = None,
+                         voltage: Optional[float] = None) -> Optional[dep.DeparturePlan]:
+        """Recompute a road-trip car's departure plan from cached readings (no
+        HA calls except a cached time zone). Used by the control loop and right
+        after the departure is changed, so the UI/HA status updates at once."""
+        device = device_state.device
+        now = now or datetime.now(timezone.utc)
+        if not (device_state.road_trip and device_state.departure_target
+                and device_state.departure_time is not None):
+            device_state.departure_plan = None
+            return None
+        soc_est = self._estimated_soc(device_state)
+        if soc_est is None:
+            device_state.departure_plan = None
+            return None
+        if voltage is None:
+            voltage = self._last_voltage or 230.0
+        self._last_voltage = voltage
+        plan = dep.plan_departure(
+            now=now, departure=device_state.departure_time,
+            soc=self._soc_for_plan(device_state, soc_est),
+            hold_soc=self.road_trip_hold_soc(device),
+            kwh_per_pct=dep.effective_kwh_per_pct(device_state.learner.kwh_per_pct, device.car_battery_kwh),
+            voltage=voltage,
+            max_amps=device.max_amperage if device.has_variable_amperage else None,
+            min_amps=device.min_amperage, fixed_power_w=device.typical_power_draw,
+            accept_ratio=device_state.accept_ratio,
+            # Rate limiting only applies while the charger is running; a
+            # (re)start should go straight to the planned amperage
+            current_amps=device_state.current_amperage if device_state.is_on else None,
+            last_amp_change=device_state.last_amp_change,
+            committed=device_state.departure_committed, tz=self.get_local_tz())
+        device_state.departure_plan = plan
+        device_state.departure_committed = plan.committed
+        return plan
+
+    def _clear_departure(self, device_state: DeviceState):
+        name = device_state.device.name
+        device_state.departure_target = False
+        device_state.departure_time = None
+        device_state.departure_committed = None
+        mqtt_client.publish_switch_state('departure_target', name, False)
+        mqtt_client.publish_entity_state('departure_time', name, '')
+
+    def _end_road_trip(self, device_state: DeviceState, reason: str):
+        device = device_state.device
+        logger.info(f"Road trip charge for {device.name} finished ({reason}) - clearing road trip mode")
+        device_state.road_trip = False
+        mqtt_client.publish_road_trip_state(device.name, False)
+        self._clear_departure(device_state)
+        device_state.departure_plan = None
+        device_state.low_power_since = None
+        self.notifier.clear_prefix(self._alert_key(device, ''))
+        self._restore_car_limit(device_state)
+
+    def _read_entity_float(self, entity_id: str) -> Optional[float]:
+        try:
+            response = requests.get(f"{self.hass_url}/api/states/{entity_id}",
+                                    headers=self.get_headers(), timeout=10)
+            response.raise_for_status()
+            return float(response.json().get('state'))
+        except Exception as e:
+            logger.warning(f"Could not read {entity_id}: {e}")
+            return None
+
+    def _set_number(self, entity_id: str, value: float) -> bool:
+        domain = entity_id.split('.')[0]
+        domain = domain if domain in ('number', 'input_number') else 'number'
+        try:
+            response = requests.post(f"{self.hass_url}/api/services/{domain}/set_value",
+                                     headers=self.get_headers(),
+                                     json={'entity_id': entity_id, 'value': value}, timeout=15)
+            response.raise_for_status()
+            logger.info(f"Set {entity_id} to {value}")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to set {entity_id} to {value}: {e}")
+            return False
+
+    def _ensure_car_limit(self, device_state: DeviceState, target: float, now: datetime):
+        """Raise the car's own charge limit to target if it's lower. Remembers
+        the original value for _restore_car_limit and alerts if the car
+        doesn't take the new value within 5 minutes (it may be asleep)."""
+        device = device_state.device
+        entity = device.car_charge_limit_entity
+        if not entity:
+            return
+        current = self._read_entity_float(entity)
+        if current is None:
+            return
+        key = self._alert_key(device, 'limit')
+        if current >= target - 0.5:
+            if device_state.car_limit_requested is not None:
+                device_state.car_limit_requested = None
+                device_state.car_limit_requested_at = None
+            self.notifier.clear(key)
+            return
+        if device_state.car_limit_original is None:
+            device_state.car_limit_original = current
+        if (device_state.car_limit_requested == target and device_state.car_limit_requested_at
+                and now - device_state.car_limit_requested_at < timedelta(minutes=15)):
+            if now - device_state.car_limit_requested_at >= timedelta(minutes=5):
+                self.notifier.notify(key, f"Couldn't raise {device.name}'s charge limit",
+                                     f"Asked {device.name} to raise its charge limit to {target:.0f}% but it's "
+                                     f"still {current:.0f}%. The car may be asleep - please set it in the car app.")
+            return
+        logger.info(f"Raising {device.name} charge limit {current:.0f}% -> {target:.0f}% for road trip")
+        self._set_number(entity, target)
+        device_state.car_limit_requested = target
+        device_state.car_limit_requested_at = now
+
+    def _restore_car_limit(self, device_state: DeviceState):
+        original = device_state.car_limit_original
+        if original is None:
+            return
+        entity = device_state.device.car_charge_limit_entity
+        if not entity or self._set_number(entity, original):
+            if entity:
+                logger.info(f"Restored {device_state.device.name} charge limit to {original:.0f}%")
+            device_state.car_limit_original = None
+            device_state.car_limit_requested = None
+            device_state.car_limit_requested_at = None
+        # on failure: keep car_limit_original and retry next loop
+
+    def _check_charge_refusal(self, device_state: DeviceState, now: datetime, hold: float):
+        """Alert when road trip wants charge, the charger is on, but the car
+        isn't drawing power (car's own charge limit reached, or unplugged)."""
+        device = device_state.device
+        key = self._alert_key(device, 'refusal')
+        plan = device_state.departure_plan
+        if plan is not None:
+            wants = plan.phase in ('bulk', 'final', 'deadline', 'after_departure')
+        else:
+            wants = (not device_state.departure_target and device_state.car_soc is not None
+                     and device_state.car_soc < hold)
+        if not (wants and device_state.is_on and device_state.auto_control
+                and device.current_power_sensor):
+            device_state.low_power_since = None
+            self.notifier.clear(key)
+            return
+        if device_state.last_power >= dep.CHARGING_MIN_POWER_W:
+            device_state.low_power_since = None
+            self.notifier.clear(key)
+            return
+        if device_state.low_power_since is None:
+            device_state.low_power_since = now
+            return
+        if now - device_state.low_power_since < timedelta(minutes=10):
+            return
+        soc = device_state.last_good_soc
+        soc_txt = f"{soc:.0f}%" if soc is not None else "unknown"
+        limit = (self._read_entity_float(device.car_charge_limit_entity)
+                 if device.car_charge_limit_entity else None)
+        if limit is not None and soc is not None and soc >= limit - 1:
+            message = (f"{device.name} stopped accepting charge at {soc_txt} - the car's own charge "
+                       f"limit is {limit:.0f}%. Raise it in the car app.")
+        else:
+            message = (f"{device.name} isn't accepting charge (charger on, drawing "
+                       f"{device_state.last_power:.0f} W, SoC {soc_txt}). Check the car's charge "
+                       f"limit and that it's plugged in.")
+        self.notifier.notify(key, f"{device.name} not accepting charge", message)
 
     def refresh_completion_status(self, device_state: DeviceState):
         """Clear a stale has_completed flag if the completion sensor has gone off
@@ -967,12 +1379,19 @@ class SolarController:
                     devices_to_turn_on.pop(existing_index)
                 continue
 
-            # Skip fully-charged cars
-            if device.is_car and self.get_car_charge_tier(device_state) == 'full':
+            car_tier = self.get_car_charge_tier(device_state) if device.is_car else None
+
+            # Road trip final stretch: keep the planned amperage from phase 1
+            # (charging faster would just finish early)
+            if car_tier == 'departure' and existing_index is not None:
+                continue
+
+            # Skip fully-charged cars and road-trip cars holding before the final stretch
+            if car_tier in ('full', 'hold'):
                 optional_devices.append({
                     'name': device.name,
                     'power': 0,
-                    'reason': 'Car fully charged'
+                    'reason': self._car_skip_reason(device_state, car_tier)
                 })
                 if existing_index is not None:
                     devices_to_turn_on.pop(existing_index)
@@ -1032,13 +1451,13 @@ class SolarController:
             # Initialize/update device states
             self.initialize_device_states()
 
-            # Refresh car SoC caches (and auto-clear completed road trips)
-            self.refresh_car_states()
-            
             # Get current conditions
             grid_power = self.get_grid_power()
             voltage = self.get_grid_voltage()
             current_time = datetime.now(timezone.utc)
+
+            # Refresh car SoC caches, road trip plans (auto-clears finished trips)
+            self.refresh_car_states(voltage)
             
             # Load settings
             settings = self.load_settings()
@@ -1128,8 +1547,12 @@ class SolarController:
                             'reason': 'Minimum on time not met'
                         })
                         logger.info(f"Device {device.name} must stay on due to minimum on time")
+                        # Road trip final stretch keeps its planned amperage
+                        if device.is_car and self.get_car_charge_tier(device_state) == 'departure':
+                            amps, power = self._departure_amps_power(device_state, voltage)
+                            devices_to_turn_on.append((device_state, power, amps))
                         # For variable amperage devices in tariff mode, set to maximum
-                        if device.has_variable_amperage and self.get_current_tariff_mode() in ['cheap', 'free']:
+                        elif device.has_variable_amperage and self.get_current_tariff_mode() in ['cheap', 'free']:
                             max_amperage = device.max_amperage
                             power = voltage * max_amperage
                             devices_to_turn_on.append((device_state, power, max_amperage))
@@ -1166,6 +1589,20 @@ class SolarController:
                                 f"(SoC {device_state.car_soc}%) - mandatory charge at max rate")
                     continue
 
+                # Road trip final stretch / deadline: mandatory at any tariff,
+                # at the planned amperage
+                if device.is_car and self.get_car_charge_tier(device_state) == 'departure':
+                    amps, power = self._departure_amps_power(device_state, voltage)
+                    mandatory_devices.append({
+                        'name': device.name,
+                        'power': power,
+                        'reason': f'Road trip: {device_state.departure_plan.status}'
+                    })
+                    devices_to_turn_on.append((device_state, power, amps))
+                    logger.info(f"Car {device.name} road trip {device_state.departure_plan.phase} - "
+                                f"mandatory charge at {amps}A")
+                    continue
+
             self.debug_state.mandatory_devices = mandatory_devices
 
             # Determine control mode and run appropriate logic
@@ -1190,6 +1627,21 @@ class SolarController:
 
         except Exception as e:
             logger.error(f"Error in control loop: {e}")
+
+    def _departure_amps_power(self, device_state: DeviceState, voltage: float):
+        """(amperage, budgeted power) for a road-trip car in its final stretch."""
+        device = device_state.device
+        plan = device_state.departure_plan
+        if device.has_variable_amperage:
+            amps = plan.amps if plan is not None and plan.amps is not None else device.max_amperage
+            return amps, voltage * amps
+        power = self.get_device_power(device_state) if device_state.is_on else device.typical_power_draw
+        return None, power
+
+    def _car_skip_reason(self, device_state: DeviceState, car_tier: str) -> str:
+        if car_tier == 'hold' and device_state.departure_plan is not None:
+            return f'Road trip: {device_state.departure_plan.status}'
+        return 'Car fully charged'
 
     def _determine_control_mode(self) -> str:
         """Determine which control mode to use based on tariff mode and time of day."""
@@ -1256,9 +1708,10 @@ class SolarController:
             device = device_state.device
             # Cars below the protection floor keep the max-amperage decision from
             # phase 1 — don't downscale them to fit the solar budget
-            if device.is_car and self.get_car_charge_tier(device_state) == 'floor':
+            car_tier = self.get_car_charge_tier(device_state) if device.is_car else None
+            if car_tier in ('floor', 'departure'):
                 available_power -= power
-                logger.info(f"Mandatory car {device.name} below protection floor - keeping max rate")
+                logger.info(f"Mandatory car {device.name} ({car_tier}) - keeping planned rate")
                 continue
             if device.has_variable_amperage:
                 # Determine optimal amperage to set on the device
@@ -1321,13 +1774,15 @@ class SolarController:
                 })
                 continue
 
-            # Skip fully-charged cars
-            if device.is_car and self.get_car_charge_tier(device_state) == 'full':
-                logger.info(f"Skipping {device.name} - car fully charged")
+            # Skip fully-charged cars and road-trip cars holding before the final stretch
+            car_tier = self.get_car_charge_tier(device_state) if device.is_car else None
+            if car_tier in ('full', 'hold'):
+                reason = self._car_skip_reason(device_state, car_tier)
+                logger.info(f"Skipping {device.name} - {reason}")
                 optional_devices.append({
                     'name': device.name,
                     'power': 0,
-                    'reason': 'Car fully charged'
+                    'reason': reason
                 })
                 continue
 
@@ -1444,6 +1899,10 @@ class SolarController:
             car_tier = self.get_car_charge_tier(device_state) if device.is_car else None
             car_needs_charging = car_tier in ('floor', 'cheap')
 
+            # Road trip final stretch: already scheduled in phase 1 at its planned amperage
+            if car_tier == 'departure' and existing_index is not None:
+                continue
+
             # Skip if no charging requirement of any kind applies
             has_one_off = device_state.one_off_charge_target is not None
             has_regular = bool(device.min_daily_power)
@@ -1533,7 +1992,8 @@ class SolarController:
 
             if not needs_charging:
                 if device.is_car and not has_one_off and not has_regular:
-                    reason = 'Car fully charged' if car_tier == 'full' else 'Car SoC target met - waiting for solar'
+                    reason = (self._car_skip_reason(device_state, car_tier) if car_tier in ('full', 'hold')
+                              else 'Car SoC target met - waiting for solar')
                 elif not has_one_off and not has_regular:
                     reason = 'Charge target met'
                 else:
@@ -1570,7 +2030,7 @@ class SolarController:
                 
             if car_needs_charging and not has_one_off and not has_regular:
                 turn_on_reason = ('Car below protection floor' if car_tier == 'floor'
-                                  else 'Car charging to road trip target (100%)' if device_state.road_trip
+                                  else f'Car charging to road trip target ({self.road_trip_hold_soc(device):.0f}%)' if device_state.road_trip
                                   else f'Car charging on cheap power (target {device.car_cheap_soc:.0f}%)')
             else:
                 turn_on_reason = 'Minimum daily power requirement not met'

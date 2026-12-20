@@ -107,6 +107,7 @@ class TestDeviceToDict:
             "min_on_time", "min_off_time", "run_once", "completion_sensor",
             "order", "energy_delivered_today", "min_daily_power",
             "is_car", "car_soc_sensor", "car_floor_soc", "car_cheap_soc",
+            "car_road_trip_soc", "car_battery_kwh", "car_charge_limit_entity",
         }
         assert set(result.keys()) == expected_keys
 

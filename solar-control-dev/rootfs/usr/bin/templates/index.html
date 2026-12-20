@@ -348,7 +348,30 @@
                                     <small class="help-text">Charged during cheap/free tariff windows. Above this, excess solar only.</small>
                                 </div>
                             </div>
-                            <small class="help-text">The <strong>&#129523; Road trip</strong> button on the device card charges to 100% on cheap/free power and clears itself when full.</small>
+                            <div class="field-row">
+                                <div class="form-group">
+                                    <label for="dm_car_road_trip_soc">Road trip charge to</label>
+                                    <div class="field-with-unit">
+                                        <input type="number" id="dm_car_road_trip_soc" name="car_road_trip_soc" min="50" max="100" step="1" placeholder="90">
+                                        <span class="unit-label">%</span>
+                                    </div>
+                                    <small class="help-text">Road trip charges to this on cheap/free power. With a departure time it holds here and tops up to 100% just before you leave.</small>
+                                </div>
+                                <div class="form-group">
+                                    <label for="dm_car_battery_kwh">Battery capacity</label>
+                                    <div class="field-with-unit">
+                                        <input type="number" id="dm_car_battery_kwh" name="car_battery_kwh" min="1" step="0.1" placeholder="75">
+                                        <span class="unit-label">kWh</span>
+                                    </div>
+                                    <small class="help-text">Optional. A starting guess for kWh per %; the real value is learned while charging (needs a power sensor).</small>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="dm_car_charge_limit_entity_input">Car Charge Limit Entity</label>
+                                {{ entity_widget('dm_car_charge_limit_entity', entities, filter_type='number', placeholder='Search number entities...', input_name='car_charge_limit_entity') }}
+                                <small class="help-text">Optional. The car's own charge limit (e.g. number.my_car_charging_limit). Road trip raises it as needed and restores it afterwards.</small>
+                            </div>
+                            <small class="help-text">The <strong>&#129523; Road trip</strong> toggle on the device card charges to the road trip level on cheap/free power. Turn on <strong>&#128336; Depart</strong> and pick a time to reach 100% right at departure.</small>
                         </div>
                     </div>
                 </div>
@@ -425,6 +448,13 @@
                                value="{{ grid_config.site_export_limit if grid_config and grid_config.site_export_limit else '' }}" style="flex:1">
                         <span class="unit">W</span>
                     </div>
+                </div>
+
+                <div class="form-group">
+                    <label for="gm_notify_service">Notify Service: <span class="tooltip">ⓘ<span class="tooltiptext">Alerts (e.g. the car not accepting a road trip charge) always appear as Home Assistant notifications. Optionally also send them to a notify service such as your phone.</span></span></label>
+                    <input type="text" id="gm_notify_service" placeholder="notify.mobile_app_your_phone"
+                           value="{{ grid_config.notify_service if grid_config and grid_config.notify_service else '' }}">
+                    <small class="help-text">Optional. Leave empty for Home Assistant notifications only.</small>
                 </div>
 
                 <div class="form-group">
@@ -635,6 +665,21 @@
                         }
                         const rtToggle = carSection.querySelector('.road-trip-toggle');
                         if (rtToggle) rtToggle.checked = !!device.road_trip;
+                        const depToggle = carSection.querySelector('.departure-toggle');
+                        if (depToggle) depToggle.checked = !!device.departure_target;
+                        const pickerRow = carSection.querySelector('.departure-picker-row');
+                        const picker = carSection.querySelector('.departure-picker');
+                        if (pickerRow) pickerRow.style.display = device.departure_target ? '' : 'none';
+                        // Don't overwrite the picker while the user is editing it
+                        if (picker && document.activeElement !== picker) {
+                            picker.value = device.departure_time_local || '';
+                        }
+                        const statusEl = carSection.querySelector('.road-trip-status');
+                        if (statusEl) {
+                            const show = device.road_trip && device.road_trip_status;
+                            statusEl.textContent = show ? device.road_trip_status : '';
+                            statusEl.style.display = show ? '' : 'none';
+                        }
                     }
 
                     const acToggle = card.querySelector('.auto-control-toggle');
@@ -798,7 +843,64 @@
                 toggle.checked = !enable;
             }
         }
-        document.addEventListener('change', (e) => {
+        // Departure target: turning it on needs a time, so show the picker and
+        // only POST once a time exists (the server rejects enabling without one).
+        async function postDeparture(name, body) {
+            const response = await apiCall(`/api/devices/${encodeURIComponent(name)}/departure`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+            updateDeviceCards();
+            // The server re-runs the control loop right away; pick up its result
+            setTimeout(updateDeviceCards, 2500);
+            return response;
+        }
+        function defaultDepartureValue() {
+            // Tomorrow 07:00 local, in datetime-local format
+            const d = new Date();
+            d.setDate(d.getDate() + 1);
+            d.setHours(7, 0, 0, 0);
+            const pad = n => String(n).padStart(2, '0');
+            return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T07:00`;
+        }
+        document.addEventListener('change', async (e) => {
+            if (e.target.classList.contains('departure-toggle')) {
+                const toggle = e.target;
+                const name = toggle.dataset.deviceName;
+                const section = toggle.closest('.car-section');
+                const picker = section.querySelector('.departure-picker');
+                const pickerRow = section.querySelector('.departure-picker-row');
+                try {
+                    if (toggle.checked) {
+                        if (!picker.value) picker.value = defaultDepartureValue();
+                        pickerRow.style.display = '';
+                        await postDeparture(name, { enabled: true, time: picker.value });
+                    } else {
+                        pickerRow.style.display = 'none';
+                        await postDeparture(name, { enabled: false });
+                    }
+                } catch (error) {
+                    console.error(`Error setting departure for ${name}:`, error);
+                    alert('Could not set departure: ' + error.message);
+                    toggle.checked = !toggle.checked;
+                }
+                return;
+            }
+            if (e.target.classList.contains('departure-picker')) {
+                const picker = e.target;
+                if (!picker.value) return;
+                try {
+                    await postDeparture(picker.dataset.deviceName, { time: picker.value });
+                } catch (error) {
+                    console.error('Error setting departure time:', error);
+                    alert('Could not set departure time: ' + error.message);
+                    // Snap the picker back to the saved departure
+                    picker.blur();
+                    updateDeviceCards();
+                }
+                return;
+            }
             if (e.target.classList.contains('road-trip-toggle')) {
                 postToggle(e.target, 'road_trip');
             }
@@ -896,6 +998,16 @@
                         if (device.car_cheap_soc != null) {
                             document.getElementById('dm_car_cheap_soc').value = device.car_cheap_soc;
                         }
+                        if (device.car_road_trip_soc != null) {
+                            document.getElementById('dm_car_road_trip_soc').value = device.car_road_trip_soc;
+                        }
+                        if (device.car_battery_kwh != null) {
+                            document.getElementById('dm_car_battery_kwh').value = device.car_battery_kwh;
+                        }
+                        if (device.car_charge_limit_entity) {
+                            document.getElementById('dm_car_charge_limit_entity').value = device.car_charge_limit_entity;
+                            document.getElementById('dm_car_charge_limit_entity_input').value = device.car_charge_limit_entity;
+                        }
                     }
 
                     document.getElementById('dm_order').value = device.order || 0;
@@ -933,10 +1045,16 @@
             if (deviceData.is_car) {
                 deviceData.car_floor_soc = deviceData.car_floor_soc ? parseFloat(deviceData.car_floor_soc) : null;
                 deviceData.car_cheap_soc = deviceData.car_cheap_soc ? parseFloat(deviceData.car_cheap_soc) : null;
+                deviceData.car_road_trip_soc = deviceData.car_road_trip_soc ? parseFloat(deviceData.car_road_trip_soc) : null;
+                deviceData.car_battery_kwh = deviceData.car_battery_kwh ? parseFloat(deviceData.car_battery_kwh) : null;
+                deviceData.car_charge_limit_entity = deviceData.car_charge_limit_entity || null;
             } else {
                 deviceData.car_soc_sensor = null;
                 deviceData.car_floor_soc = null;
                 deviceData.car_cheap_soc = null;
+                deviceData.car_road_trip_soc = null;
+                deviceData.car_battery_kwh = null;
+                deviceData.car_charge_limit_entity = null;
             }
 
             if (deviceData.has_variable_amperage) {
@@ -999,7 +1117,9 @@
             document.getElementById('dm_is_car').addEventListener('change', function() {
                 document.getElementById('dm_car_controls').style.display = this.checked ? 'block' : 'none';
                 if (!this.checked) {
-                    ['dm_car_floor_soc', 'dm_car_cheap_soc', 'dm_car_soc_sensor', 'dm_car_soc_sensor_input'].forEach(id => {
+                    ['dm_car_floor_soc', 'dm_car_cheap_soc', 'dm_car_soc_sensor', 'dm_car_soc_sensor_input',
+                     'dm_car_road_trip_soc', 'dm_car_battery_kwh',
+                     'dm_car_charge_limit_entity', 'dm_car_charge_limit_entity_input'].forEach(id => {
                         const el = document.getElementById(id);
                         if (el) el.value = '';
                     });
@@ -1147,6 +1267,7 @@
                 tariff_rate: document.getElementById('gm_tariff_rate').value,
                 site_export_limit: document.getElementById('gm_site_export_limit').value || null,
                 tariff_modes: JSON.parse(document.getElementById('gm_tariff_modes').value || '{}'),
+                notify_service: document.getElementById('gm_notify_service').value.trim() || null,
             };
             try {
                 await apiCall('/api/config/grid', {

@@ -23,13 +23,24 @@
     {% if device.is_car %}
     <div class="car-section" data-device-name="{{ device.name }}">
         <span class="car-soc">🔋 --%</span>
-        <span class="mini-toggle" title="Charge to 100% on cheap/free power">
+        <span class="mini-toggle" title="Charge to the road trip level ({{ (device.car_road_trip_soc or 90)|int }}%) on cheap/free power">
             <label class="switch mini-switch">
                 <input type="checkbox" class="road-trip-toggle" data-device-name="{{ device.name }}">
                 <span class="slider round"></span>
             </label>
             <span class="mini-toggle-label">🧳 Road trip</span>
         </span>
+        <span class="mini-toggle" title="Hold at the road trip level, then reach 100% right at departure">
+            <label class="switch mini-switch">
+                <input type="checkbox" class="departure-toggle" data-device-name="{{ device.name }}">
+                <span class="slider round"></span>
+            </label>
+            <span class="mini-toggle-label">🕐 Depart</span>
+        </span>
+        <span class="departure-picker-row" style="display:none">
+            <input type="datetime-local" class="departure-picker" data-device-name="{{ device.name }}">
+        </span>
+        <span class="road-trip-status" style="display:none"></span>
     </div>
     {% endif %}
     <div class="auto-control-section" data-device-name="{{ device.name }}">

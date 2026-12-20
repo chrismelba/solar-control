@@ -164,6 +164,24 @@
                             <label for="car_cheap_soc">Charge on cheap power to (%): <span class="tooltip">ⓘ<span class="tooltiptext">Charged during cheap/free tariff windows. Above this, excess solar only.</span></span></label>
                             <input type="number" id="car_cheap_soc" name="car_cheap_soc" min="0" max="100" step="1">
                         </div>
+
+                        <div class="form-group">
+                            <label for="car_road_trip_soc">Road trip charge to (%): <span class="tooltip">ⓘ<span class="tooltiptext">Road trip charges to this on cheap/free power (default 90). With a departure time it holds here and tops up to 100% just before you leave.</span></span></label>
+                            <input type="number" id="car_road_trip_soc" name="car_road_trip_soc" min="50" max="100" step="1" placeholder="90">
+                        </div>
+
+                        <div class="form-group">
+                            <label for="car_battery_kwh">Battery capacity (kWh): <span class="tooltip">ⓘ<span class="tooltiptext">Optional starting guess for kWh per %; the real value is learned while charging (needs a power sensor).</span></span></label>
+                            <input type="number" id="car_battery_kwh" name="car_battery_kwh" min="1" step="0.1">
+                        </div>
+
+                        {{ entity_field(
+                            'car_charge_limit_entity', entities,
+                            label='Car Charge Limit Entity:',
+                            filter_type='number',
+                            placeholder='Search number entities...',
+                            tooltip='Optional. The car\'s own charge limit. Road trip raises it as needed and restores it afterwards.'
+                        ) }}
                     </div>
                 </div>
             </div>
@@ -210,7 +228,9 @@
         document.getElementById('is_car').addEventListener('change', function() {
             document.getElementById('car-controls').style.display = this.checked ? 'block' : 'none';
             if (!this.checked) {
-                ['car_floor_soc', 'car_cheap_soc', 'car_soc_sensor', 'car_soc_sensor_input'].forEach(id => {
+                ['car_floor_soc', 'car_cheap_soc', 'car_soc_sensor', 'car_soc_sensor_input',
+                 'car_road_trip_soc', 'car_battery_kwh',
+                 'car_charge_limit_entity', 'car_charge_limit_entity_input'].forEach(id => {
                     const el = document.getElementById(id);
                     if (el) el.value = '';
                 });
@@ -225,10 +245,16 @@
             if (deviceData.is_car) {
                 deviceData.car_floor_soc = deviceData.car_floor_soc ? parseFloat(deviceData.car_floor_soc) : null;
                 deviceData.car_cheap_soc = deviceData.car_cheap_soc ? parseFloat(deviceData.car_cheap_soc) : null;
+                deviceData.car_road_trip_soc = deviceData.car_road_trip_soc ? parseFloat(deviceData.car_road_trip_soc) : null;
+                deviceData.car_battery_kwh = deviceData.car_battery_kwh ? parseFloat(deviceData.car_battery_kwh) : null;
+                deviceData.car_charge_limit_entity = deviceData.car_charge_limit_entity || null;
             } else {
                 deviceData.car_soc_sensor = null;
                 deviceData.car_floor_soc = null;
                 deviceData.car_cheap_soc = null;
+                deviceData.car_road_trip_soc = null;
+                deviceData.car_battery_kwh = null;
+                deviceData.car_charge_limit_entity = null;
             }
             if (deviceData.min_daily_power) {
                 deviceData.min_daily_power = parseFloat(deviceData.min_daily_power);
@@ -451,6 +477,16 @@
                     }
                     if (device.car_cheap_soc != null) {
                         document.getElementById('car_cheap_soc').value = device.car_cheap_soc;
+                    }
+                    if (device.car_road_trip_soc != null) {
+                        document.getElementById('car_road_trip_soc').value = device.car_road_trip_soc;
+                    }
+                    if (device.car_battery_kwh != null) {
+                        document.getElementById('car_battery_kwh').value = device.car_battery_kwh;
+                    }
+                    if (device.car_charge_limit_entity) {
+                        document.getElementById('car_charge_limit_entity').value = device.car_charge_limit_entity;
+                        document.getElementById('car_charge_limit_entity_input').value = device.car_charge_limit_entity;
                     }
                 }
 

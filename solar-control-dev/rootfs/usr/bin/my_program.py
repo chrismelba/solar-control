@@ -15,7 +15,9 @@ from runtime_state import serialize_runtime_state, apply_runtime_state
 from mqtt_client import (connect as mqtt_connect, disconnect as mqtt_disconnect,
                          publish_message, update_device_state, publish_status,
                          sync_device_switch_discovery, sync_global_switch_discovery,
-                         publish_switch_state, set_switch_command_handler)
+                         publish_switch_state, set_switch_command_handler,
+                         publish_entity_state)
+from departure import parse_departure
 
 HASS_URL = os.environ.get('HASS_URL', 'http://supervisor/core')
 
@@ -178,9 +180,21 @@ def sync_mqtt_discovery():
     road trip switch per car, auto-control switch per device, and the
     global power optimization switch."""
     try:
-        cars = {name: ds.road_trip for name, ds in controller.device_states.items()
-                if ds.device.is_car}
+        car_states = {name: ds for name, ds in controller.device_states.items()
+                      if ds.device.is_car}
+        cars = {name: ds.road_trip for name, ds in car_states.items()}
         sync_device_switch_discovery('road_trip', cars, sw_version=APP_VERSION)
+        sync_device_switch_discovery('departure_target',
+                                     {name: ds.departure_target for name, ds in car_states.items()},
+                                     sw_version=APP_VERSION)
+        sync_device_switch_discovery('departure_time',
+                                     {name: controller.format_departure_local(ds)
+                                      for name, ds in car_states.items()},
+                                     sw_version=APP_VERSION)
+        sync_device_switch_discovery('road_trip_status',
+                                     {name: controller.car_status_text(ds)[:255]
+                                      for name, ds in car_states.items()},
+                                     sw_version=APP_VERSION)
         all_devices = {name: ds.auto_control
                        for name, ds in controller.device_states.items()}
         sync_device_switch_discovery('auto_control', all_devices, sw_version=APP_VERSION)
@@ -195,10 +209,78 @@ def _handle_road_trip_command(device_name, enabled):
     if not device_state or not device_state.device.is_car:
         logger.warning(f"MQTT road trip command for unknown car: {device_name}")
         return
-    device_state.road_trip = enabled
+    _set_road_trip(device_state, enabled)
     logger.info(f"Road trip mode for {device_name} set to {enabled} via MQTT")
+
+
+def _set_road_trip(device_state, enabled):
+    """Shared by the REST route and MQTT handler. Turning road trip off also
+    clears any departure target (e.g. the 'car left home' automation)."""
+    device_state.road_trip = bool(enabled)
+    if not enabled:
+        controller._clear_departure(device_state)
     save_runtime_state()
-    publish_switch_state('road_trip', device_name, enabled)
+    publish_switch_state('road_trip', device_state.device.name, device_state.road_trip)
+    controller.replan_departure(device_state)
+    controller.publish_car_entities(device_state)
+    _run_control_loop_soon()
+
+
+def _set_departure(device_state, enabled=None, time_value=None):
+    """Update departure targeting. enabled=None leaves the switch alone;
+    time_value=None leaves the time alone ('' clears it). Enabling the target
+    also turns road trip on. Raises ValueError for an unparseable/past time."""
+    if time_value is not None:
+        new_time = parse_departure(time_value, controller.get_local_tz(),
+                                   datetime.now(timezone.utc))
+        if new_time != device_state.departure_time:
+            device_state.departure_time = new_time
+            device_state.departure_committed = None
+    if enabled is not None:
+        device_state.departure_target = bool(enabled)
+        device_state.departure_committed = None
+        if enabled and not device_state.road_trip:
+            device_state.road_trip = True
+            publish_switch_state('road_trip', device_state.device.name, True)
+    save_runtime_state()
+    publish_switch_state('departure_target', device_state.device.name, device_state.departure_target)
+    controller.replan_departure(device_state)
+    controller.publish_car_entities(device_state)
+    _run_control_loop_soon()
+
+
+def _run_control_loop_soon():
+    """Apply a road trip change now rather than at the next minute tick
+    (the loop's lock makes this a no-op if an iteration is already running)."""
+    threading.Thread(target=controller.run_control_loop, daemon=True,
+                     name='control-loop-now').start()
+
+
+def _handle_departure_target_command(device_name, enabled):
+    """The 'target departure' switch was flipped from Home Assistant."""
+    device_state = controller.device_states.get(device_name)
+    if not device_state or not device_state.device.is_car:
+        logger.warning(f"MQTT departure target command for unknown car: {device_name}")
+        return
+    _set_departure(device_state, enabled=enabled)
+    logger.info(f"Departure target for {device_name} set to {enabled} via MQTT")
+
+
+def _handle_departure_time_command(device_name, value):
+    """A departure time was entered in Home Assistant ('HH:MM' = next occurrence)."""
+    device_state = controller.device_states.get(device_name)
+    if not device_state or not device_state.device.is_car:
+        logger.warning(f"MQTT departure time command for unknown car: {device_name}")
+        return
+    try:
+        _set_departure(device_state, time_value=value)
+        logger.info(f"Departure time for {device_name} set to "
+                    f"{controller.format_departure_local(device_state) or 'none'} via MQTT")
+    except ValueError as e:
+        logger.warning(f"Ignoring departure time '{value}' for {device_name}: {e}")
+        # Re-publish the real value so HA's text box snaps back
+        publish_entity_state('departure_time', device_name,
+                             controller.format_departure_local(device_state), force=True)
 
 def _handle_auto_control_command(device_name, enabled):
     """An auto-control switch was flipped from Home Assistant."""
@@ -219,6 +301,8 @@ def _handle_optimization_command(_device_name, enabled):
         logger.error(f"Error handling optimization command: {e}")
 
 set_switch_command_handler('road_trip', _handle_road_trip_command)
+set_switch_command_handler('departure_target', _handle_departure_target_command)
+set_switch_command_handler('departure_time', _handle_departure_time_command)
 set_switch_command_handler('auto_control', _handle_auto_control_command)
 set_switch_command_handler('optimization', _handle_optimization_command)
 sync_mqtt_discovery()
@@ -578,7 +662,8 @@ def configure_grid():
             'grid_voltage_fixed': request.form.get('grid_voltage_fixed'),
             'tariff_rate': request.form.get('tariff_rate'),
             'site_export_limit': request.form.get('site_export_limit'),
-            'tariff_modes': request.form.get('tariff_modes')
+            'tariff_modes': request.form.get('tariff_modes'),
+            'notify_service': (request.form.get('notify_service') or '').strip() or None
         }
         
         # Convert site_export_limit to float if provided
@@ -709,6 +794,11 @@ def get_devices():
                 'current_power': controller.get_device_power(device_state),
                 'car_soc': device_state.car_soc,
                 'road_trip': device_state.road_trip,
+                'departure_target': device_state.departure_target,
+                'departure_time': device_state.departure_time.isoformat() if device_state.departure_time else None,
+                'departure_time_local': controller.format_departure_local(device_state, '%Y-%m-%dT%H:%M'),
+                'road_trip_status': controller.car_status_text(device_state),
+                'road_trip_plan': controller.road_trip_attributes(device_state) if device.is_car else None,
                 'auto_control': device_state.auto_control,
                 'one_off_charge_target': device_state.one_off_charge_target,
                 'one_off_charge_delivered': (
@@ -753,13 +843,40 @@ def set_road_trip(name):
         device_state = controller.device_states.get(name)
         if not device_state:
             return jsonify({'status': 'error', 'message': 'Device not found'}), 404
-        device_state.road_trip = bool(data.get('enabled'))
+        _set_road_trip(device_state, bool(data.get('enabled')))
         logger.info(f"Road trip mode for {name} set to {device_state.road_trip}")
-        save_runtime_state()
-        publish_switch_state('road_trip', name, device_state.road_trip)
         return jsonify({'status': 'success', 'road_trip': device_state.road_trip})
     except Exception as e:
         logger.error(f"Error setting road trip mode for {name}: {e}")
+        return jsonify({'status': 'error', 'message': str(e)}), 400
+
+@app.route('/api/devices/<name>/departure', methods=['POST'])
+def set_departure(name):
+    """Body: {enabled: bool (optional), time: 'HH:MM' | 'YYYY-MM-DDTHH:MM' | '' (optional)}"""
+    try:
+        data = request.json or {}
+        device_state = controller.device_states.get(name)
+        if not device_state or not device_state.device.is_car:
+            return jsonify({'status': 'error', 'message': 'Car not found'}), 404
+        enabled = data.get('enabled')
+        time_value = data.get('time')
+        try:
+            if time_value is not None:
+                # Validate before changing anything
+                parse_departure(time_value, controller.get_local_tz(), datetime.now(timezone.utc))
+        except ValueError as e:
+            return jsonify({'status': 'error', 'message': str(e)}), 400
+        if enabled and device_state.departure_time is None and not time_value:
+            return jsonify({'status': 'error', 'message': 'Set a departure time first'}), 400
+        _set_departure(device_state, enabled=enabled, time_value=time_value)
+        logger.info(f"Departure for {name}: target={device_state.departure_target}, "
+                    f"time={controller.format_departure_local(device_state) or 'none'}")
+        return jsonify({'status': 'success',
+                        'departure_target': device_state.departure_target,
+                        'road_trip': device_state.road_trip,
+                        'departure_time_local': controller.format_departure_local(device_state, '%Y-%m-%dT%H:%M')})
+    except Exception as e:
+        logger.error(f"Error setting departure for {name}: {e}")
         return jsonify({'status': 'error', 'message': str(e)}), 400
 
 @app.route('/api/devices/<name>/auto_control', methods=['POST'])
@@ -1044,6 +1161,15 @@ def api_config_grid():
             'site_export_limit': None,
             'tariff_modes': data.get('tariff_modes', {}),
         }
+        # Keep the existing notify service if this client didn't send one
+        if 'notify_service' in data:
+            config['notify_service'] = (data.get('notify_service') or '').strip() or None
+        else:
+            try:
+                with open(CONFIG_FILE, 'r') as f:
+                    config['notify_service'] = json.load(f).get('notify_service')
+            except (FileNotFoundError, json.JSONDecodeError):
+                config['notify_service'] = None
 
         if data.get('site_export_limit'):
             try:

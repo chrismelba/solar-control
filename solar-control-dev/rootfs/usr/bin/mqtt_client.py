@@ -19,8 +19,12 @@ DEVICE_CONTROL_TOPIC = "solar_control/devices/{device_name}/control"
 DISCOVERY_PREFIX = "homeassistant"
 HA_STATUS_TOPIC = "homeassistant/status"  # HA publishes online/offline here
 
-# Discoverable switch kinds. per_device kinds get one switch per registered
-# device (topics contain the device slug); global kinds get exactly one switch.
+# Discoverable entity kinds. per_device kinds get one entity per registered
+# device (topics contain the device slug); global kinds get exactly one.
+# "component" is the HA MQTT platform (default "switch"): switches carry bool
+# state (ON/OFF); text/sensor kinds carry string state.
+DEPARTURE_TIME_PATTERN = r"^((\d{4}-\d{2}-\d{2}[ T])?([01]\d|2[0-3]):[0-5]\d)?$"
+
 SWITCH_KINDS = {
     "road_trip": {
         "config_topic": DISCOVERY_PREFIX + "/switch/solar_control/{slug}_road_trip/config",
@@ -36,6 +40,33 @@ SWITCH_KINDS = {
         "command_topic": "solar_control/devices/{slug}/auto_control/set",
         "name": "{name} auto control",
         "icon": "mdi:robot",
+        "per_device": True,
+    },
+    "departure_target": {
+        "config_topic": DISCOVERY_PREFIX + "/switch/solar_control/{slug}_departure_target/config",
+        "state_topic": "solar_control/devices/{slug}/departure_target/state",
+        "command_topic": "solar_control/devices/{slug}/departure_target/set",
+        "name": "{name} target departure",
+        "icon": "mdi:clock-check",
+        "per_device": True,
+    },
+    "departure_time": {
+        "component": "text",
+        "config_topic": DISCOVERY_PREFIX + "/text/solar_control/{slug}_departure_time/config",
+        "state_topic": "solar_control/devices/{slug}/departure_time/state",
+        "command_topic": "solar_control/devices/{slug}/departure_time/set",
+        "name": "{name} departure time",
+        "icon": "mdi:clock-outline",
+        "per_device": True,
+        "extra": {"pattern": DEPARTURE_TIME_PATTERN, "min": 0, "max": 16},
+    },
+    "road_trip_status": {
+        "component": "sensor",
+        "config_topic": DISCOVERY_PREFIX + "/sensor/solar_control/{slug}_road_trip_status/config",
+        "state_topic": "solar_control/devices/{slug}/road_trip_status/state",
+        "attributes_topic": "solar_control/devices/{slug}/road_trip_status/attributes",
+        "name": "{name} road trip status",
+        "icon": "mdi:car-clock",
         "per_device": True,
     },
     "optimization": {
@@ -142,7 +173,8 @@ def on_connect(client, userdata, flags, rc):
         client.subscribe(CONTROL_TOPIC)
         client.subscribe(DEVICE_CONTROL_TOPIC.format(device_name="+"))
         for spec in SWITCH_KINDS.values():
-            client.subscribe(spec["command_topic"].format(slug="+"))
+            if spec.get("command_topic"):
+                client.subscribe(spec["command_topic"].format(slug="+"))
         # HA publishes its birth message here; discovery must be republished
         # when HA restarts or it forgets our entities
         client.subscribe(HA_STATUS_TOPIC)
@@ -176,13 +208,9 @@ def on_message(client, userdata, msg):
             if payload == "online":
                 logging.info("Home Assistant came online - republishing MQTT discovery")
                 _publish_all_discovery()
-        elif topic == SWITCH_KINDS["optimization"]["command_topic"]:
-            _handle_switch_command("optimization", None, payload)
-        elif topic.endswith("/road_trip/set"):
-            _handle_switch_command("road_trip", topic.split("/")[2], payload)
-        elif topic.endswith("/auto_control/set"):
-            _handle_switch_command("auto_control", topic.split("/")[2], payload)
-        elif topic.startswith("solar_control/devices/"):
+        elif _route_command(topic, payload):
+            pass
+        elif topic.startswith("solar_control/devices/") and topic.endswith("/control"):
             device_name = topic.split("/")[2]
             handle_device_control(device_name, payload)
 
@@ -229,8 +257,33 @@ def handle_device_control(device_name, payload):
     except Exception as e:
         logging.error(f"Error handling device control for {device_name}: {e}")
 
+def _route_command(topic, payload):
+    """Dispatch a command topic to its entity kind. Returns True if handled."""
+    for kind, spec in SWITCH_KINDS.items():
+        command_topic = spec.get("command_topic")
+        if not command_topic:
+            continue
+        if not spec["per_device"]:
+            if topic == command_topic:
+                _handle_switch_command(kind, None, payload)
+                return True
+            continue
+        prefix, suffix = command_topic.split("{slug}")
+        if topic.startswith(prefix) and topic.endswith(suffix):
+            slug = topic[len(prefix):len(topic) - len(suffix)]
+            if slug and "/" not in slug:
+                _handle_switch_command(kind, slug, payload)
+                return True
+    return False
+
+
+def _is_switch(kind):
+    return SWITCH_KINDS[kind].get("component", "switch") == "switch"
+
+
 def _handle_switch_command(kind, slug, payload):
-    """Handle an ON/OFF command from a discovered switch."""
+    """Handle a command from a discovered entity: ON/OFF for switches
+    (handler gets a bool), the raw text for text entities."""
     entry = _switch_registry.get(kind, {}).get(slug)
     if entry is None:
         logging.warning(f"{kind} command for unknown device slug: {slug}")
@@ -240,7 +293,8 @@ def _handle_switch_command(kind, slug, payload):
         logging.warning(f"{kind} command received but no handler registered")
         return
     try:
-        handler(entry["name"], payload.strip().upper() == "ON")
+        value = payload.strip().upper() == "ON" if _is_switch(kind) else payload.strip()
+        handler(entry["name"], value)
     except Exception as e:
         logging.error(f"Error handling {kind} command for {entry['name']}: {e}")
 
@@ -269,25 +323,43 @@ def _publish_switch_config(kind, slug, device_name):
         "name": spec["name"].format(name=device_name),
         "unique_id": "solar_control_" + (f"{slug}_" if slug else "") + kind,
         "state_topic": spec["state_topic"].format(slug=slug),
-        "command_topic": spec["command_topic"].format(slug=slug),
         "icon": spec["icon"],
         "availability_topic": AVAILABILITY_TOPIC,
         "device": _device_info(),
     }
+    if spec.get("command_topic"):
+        config["command_topic"] = spec["command_topic"].format(slug=slug)
+    if spec.get("attributes_topic"):
+        config["json_attributes_topic"] = spec["attributes_topic"].format(slug=slug)
+    config.update(spec.get("extra", {}))
     publish_message(spec["config_topic"].format(slug=slug), config, retain=True)
 
 
-def _publish_switch_state_raw(kind, slug, enabled):
-    publish_message(SWITCH_KINDS[kind]["state_topic"].format(slug=slug),
-                    "ON" if enabled else "OFF", retain=True)
+def _publish_switch_state_raw(kind, slug, value):
+    if _is_switch(kind):
+        payload = "ON" if value else "OFF"
+    else:
+        payload = "" if value is None else str(value)
+    publish_message(SWITCH_KINDS[kind]["state_topic"].format(slug=slug), payload, retain=True)
+
+
+def _publish_attributes_raw(kind, slug, attributes):
+    topic = SWITCH_KINDS[kind].get("attributes_topic")
+    if topic and attributes is not None:
+        publish_message(topic.format(slug=slug), attributes, retain=True)
+
+
+def _normalise_state(kind, value):
+    return bool(value) if _is_switch(kind) else ("" if value is None else str(value))
 
 
 def _publish_all_discovery():
-    """(Re)publish discovery configs and current states for every registered switch."""
+    """(Re)publish discovery configs and current states for every registered entity."""
     for kind, entries in _switch_registry.items():
         for slug, entry in entries.items():
             _publish_switch_config(kind, slug, entry["name"])
             _publish_switch_state_raw(kind, slug, entry["state"])
+            _publish_attributes_raw(kind, slug, entry.get("attributes"))
 
 
 def publish_switch_state(kind, device_name, enabled):
@@ -295,12 +367,25 @@ def publish_switch_state(kind, device_name, enabled):
 
     device_name is None for global kinds. No-op if the switch isn't
     registered (e.g. discovery not synced yet)."""
+    publish_entity_state(kind, device_name, enabled, force=True)
+
+
+def publish_entity_state(kind, device_name, value, attributes=None, force=False):
+    """Publish the state (and optional JSON attributes) of a discovered entity.
+
+    Unless force is set, skips the publish when nothing changed, so it's
+    cheap to call every loop. No-op if the entity isn't registered."""
     slug = slugify(device_name) if device_name else None
     entry = _switch_registry.get(kind, {}).get(slug)
     if entry is None:
         return
-    entry["state"] = bool(enabled)
-    _publish_switch_state_raw(kind, slug, enabled)
+    value = _normalise_state(kind, value)
+    if force or entry.get("state") != value:
+        entry["state"] = value
+        _publish_switch_state_raw(kind, slug, value)
+    if attributes is not None and entry.get("attributes") != attributes:
+        entry["attributes"] = attributes
+        _publish_attributes_raw(kind, slug, attributes)
 
 
 def sync_device_switch_discovery(kind, states, sw_version=None):
@@ -326,9 +411,12 @@ def sync_device_switch_discovery(kind, states, sw_version=None):
             publish_message(spec["state_topic"].format(slug=slug), "", retain=True)
 
     for slug, name in desired.items():
-        registry[slug] = {"name": name, "state": bool(states[name])}
+        previous = registry.get(slug, {})
+        registry[slug] = {"name": name, "state": _normalise_state(kind, states[name]),
+                          "attributes": previous.get("attributes")}
         _publish_switch_config(kind, slug, name)
         _publish_switch_state_raw(kind, slug, registry[slug]["state"])
+        _publish_attributes_raw(kind, slug, registry[slug]["attributes"])
 
 
 def sync_global_switch_discovery(kind, enabled, sw_version=None):

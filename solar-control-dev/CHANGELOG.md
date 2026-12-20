@@ -1,5 +1,25 @@
 <!-- https://developers.home-assistant.io/docs/add-ons/presentation#keeping-a-changelog -->
 
+## [1.8.19] - 2026-12-20
+### Added
+- **Road trip departure time.** Turn on the new "🕐 Depart" toggle on a car's card (or the `switch` "<car> target departure" in HA) and pick a departure time. Until 24 hours before departure the car follows its normal daily rules. It then charges to the road trip level (default 90%) on cheap/free/solar power and holds there (no solar top-up either). Finally it runs a timed final stretch, adjusting the charging amperage every minute so it reaches 100% about 15 minutes before you leave. The final stretch runs on any tariff. If the car is too low to make it on cheap power alone, it starts early at full rate. The departure can also be set from HA via a `text` entity ("07:30" = next 07:30, or "2026-12-27 06:15").
+- **Learned kWh per %.** While charging, Solar Control measures how many kWh at the charger move the car's battery by 1% and uses that for planning. It needs the charger's power sensor; the new optional "Battery capacity" field gives it a starting guess. The learned value survives restarts.
+- **Car charge limit handling.** New optional "Car Charge Limit Entity" (e.g. `number.zeekr_7x_charging_limit`). Road trip raises the car's own limit to the road trip level, then to 100% for the final stretch, and puts the original value back afterwards. If the car doesn't take the new limit within 5 minutes (e.g. it's asleep), you get an alert.
+- **Alerts:**
+  - the car stops accepting charge while road trip wants it to charge (10 minutes of charger-on with no draw); the alert names the car's own charge limit when that's the cause
+  - the car can't make 100% by departure even at full rate
+  - the car's limit couldn't be raised
+  - the car's SoC stops updating during the final stretch
+  - departure passed below 100%
+  - the car is ready
+  
+  Alerts appear as Home Assistant notifications and clear themselves when resolved. The new optional "Notify Service" setting (grid settings) also sends them to e.g. your phone.
+- "<car> road trip status" `sensor` in HA (e.g. "Holding at 90% · final charge 04:35 · depart 07:30"), with the plan in its attributes. The same line is shown on the car's card.
+
+### Changed
+- Road trip without a departure time now charges to the road trip level (default 90%, configurable per car) instead of 100%, then clears itself.
+- Turning road trip off (e.g. your "car left home" automation) also clears the departure time and restores the car's charge limit. A departure that passed more than an hour ago clears road trip automatically, so the car won't charge to 100% at full rate when it gets home.
+
 ## [1.8.18] - 2026-11-12
 ### Fixed
 - Grid power sensor reading `unknown`/`unavailable` (e.g. during a battery fault) is now explicitly treated as "no surplus": available power is 0W so optional loads are shed rather than switched on, and the debug page shows the sensor state and that the controller is failing safe. Previously this only happened as a side effect of a parse error. Note: if your grid sensor is a template that defaults missing inputs to 0 (`float(default=0)`), it will report a bogus number instead of `unknown` — give such templates an `availability:` so this protection can kick in.

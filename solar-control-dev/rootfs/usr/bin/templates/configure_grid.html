@@ -101,6 +101,14 @@
             </div>
 
             <div class="form-group">
+                <label for="notify_service">Notify Service: <span class="tooltip">ⓘ<span class="tooltiptext">Alerts (e.g. the car not accepting a road trip charge) always appear as Home Assistant notifications. Optionally also send them to a notify service such as your phone.</span></span></label>
+                <input type="text" name="notify_service" id="notify_service"
+                       placeholder="notify.mobile_app_your_phone"
+                       value="{{ config.notify_service if config and config.notify_service else '' }}">
+                <p class="help-text">Optional. Leave empty to use Home Assistant notifications only.</p>
+            </div>
+
+            <div class="form-group">
                 <label for="tariff_rate_input">Tariff Rate Entity: <span class="tooltip">ⓘ<span class="tooltiptext">Select a sensor that provides your current electricity tariff rate. This is not currently used, but will be used in future to manage off-peak power when solar is insufficient.</span></span></label>
                 {{ entity_widget(
                     'tariff_rate', entities,

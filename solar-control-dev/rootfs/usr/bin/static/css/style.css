@@ -1202,6 +1202,24 @@ input:checked + .slider:before {
     background-color: #22c55e;
 }
 
+/* Road trip departure picker + status line */
+.departure-picker-row {
+    display: inline-flex;
+    align-items: center;
+}
+
+.departure-picker {
+    font-size: 0.75rem;
+    padding: 0.15rem 0.3rem;
+    max-width: 11.5rem;
+}
+
+.road-trip-status {
+    flex-basis: 100%;
+    font-size: 0.72rem;
+    color: var(--text-secondary, #6b7280);
+}
+
 .auto-control-section {
     display: flex;
     flex-direction: row;
